@@ -7,8 +7,8 @@
 ## How to Run
 
 Run these commands from the repository root in Windows PowerShell.
-The application uses Python 3.10+ syntax. Virtual-environment activation
-is not required when calling its Python executable directly.
+Python **3.10 or higher** is required. Virtual-environment activation is
+not required when calling its Python executable directly.
 
 Create the environment and install dependencies if needed:
 
@@ -162,6 +162,23 @@ requires a final specialist decision.
   unauthorized actions; rejection at every flagged stage; stale decisions;
   material changes; distinct stock flags; and routing/pricing regression checks.
 
+**Known limitations confirmed in review.** The sample results pass, but
+these cases remain unresolved in the current application:
+
+- If a required regional manager cannot be resolved, storage treats the
+  missing approver as specialist-only, allowing the manager step to be bypassed.
+- Approval records, quote status, snapshots, and audit entries are committed
+  separately. An audit-write failure can leave an approved quote without its
+  decision audit entry; the workflow has no atomic concurrency guard.
+- Duplicate detection is limited to one batch. The same RFQ and lines in
+  separate batches can create two actionable requests within 24 hours.
+- Approval tiers use the rounded effective discount. For example, 15.0043%
+  rounds to 15%, incorrectly selecting specialist-only approval below $25,000.
+- A product missing from the reporting export defaults to a zero list price
+  instead of blocking or explicitly flagging missing pricing.
+
+The passing suite does not establish correctness for these failure cases.
+
 ## Production
 
 The diagram shows the reporting-data boundary and human approval gate.
@@ -184,3 +201,19 @@ The current implementation uses a mock stock service, CSV reporting data,
 a caller-supplied identity header, and SQLite. It does not include a live
 SAP integration, a customer-delivery endpoint, an approver-facing UI,
 or an API endpoint for querying the audit log.
+
+**Recommended before production (not implemented):**
+
+- Block approval when required approver or pricing data is missing. Preserve
+  the required tier independently of the resolved approver; compare precise
+  discount values to policy thresholds and round only for display.
+- Commit each decision, state change, snapshot, and audit entry together;
+  guard transitions against concurrent requests. Check persisted recent
+  quotes for duplicates across batches. Add regression tests for these cases.
+- Replace caller-supplied identity with verified authentication and validate
+  stock-response fields before use. Add tests for malformed responses and
+  interrupted writes. Pin dependencies and verify installation on supported
+  Python versions before deployment.
+
+The ten supplied samples are verified for the demo. The limitations above
+remain production blockers; documenting them does not change application behavior.
