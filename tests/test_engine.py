@@ -5,6 +5,8 @@ to the mock/real stock API, which is covered separately by stock_client's
 own retry behavior against the mock server."""
 from datetime import datetime, timedelta
 
+import pytest
+
 from src.duplicates import find_duplicates
 from src.pricing import price_quote
 from src.rules import (
@@ -158,51 +160,66 @@ def test_low_confidence_flag(config):
     assert flags[0].reason == "extraction confidence 0.62"
 
 
-def test_out_of_stock_flag(config):
-    # Stub stands in for the stock API HTTP call: part found, but zero stock everywhere.
-    lines = [make_line(1, "RL110322", 2)]
-    stock_results = {
-        "RL110322": StockResult(
-            status=OK,
-            part_number="RL110322",
-            warehouses={"DAL": 0, "PHX": 0, "ATL": 0},
-            as_of=config.now,
-        )
+@pytest.mark.parametrize(
+    "status,warehouses,age_hours,expected_reasons",
+    [
+        (OK, {"DAL": 0, "PHX": 0, "ATL": 0}, 0,
+         ["out of stock in all warehouses"]),
+        (UNAVAILABLE, None, None, ["stock unavailable after retries"]),
+        (NOT_FOUND, None, None, ["part not found in stock API"]),
+        (None, None, None, ["stock unavailable after retries"]),
+        (OK, {"DAL": 0, "PHX": 1, "ATL": 0}, 25, ["stale"]),
+        (OK, {"DAL": 0, "PHX": 0, "ATL": 0}, 25,
+         ["out of stock in all warehouses", "stale"]),
+        (OK, {"DAL": 0, "PHX": 1, "ATL": 0}, 0, []),
+        (OK, {"DAL": 0, "PHX": 1, "ATL": 0}, 24, []),
+    ],
+    ids=["zero-inventory", "api-failure", "missing-product", "missing-result",
+         "stale-reading", "zero-and-stale", "available", "freshness-boundary"],
+)
+def test_stock_flags(config, status, warehouses, age_hours, expected_reasons):
+    as_of = config.now - timedelta(hours=age_hours) if age_hours is not None else None
+    results = {} if status is None else {
+        "PART": StockResult(status=status, part_number="PART", warehouses=warehouses, as_of=as_of)
     }
-    flags = stock_flags(lines, stock_results, config)
-
-    assert len(flags) == 1
-    assert flags[0].line == 1
-    assert flags[0].reason == "stock unavailable after retries"
-
-
-def test_stale_stock_flag(config):
-    # Stub stands in for the stock API HTTP call: reading is over 24h old.
-    stale_as_of = config.now - timedelta(hours=25)
-    lines = [make_line(1, "RL107944", 20)]
-    stock_results = {
-        "RL107944": StockResult(
-            status=OK,
-            part_number="RL107944",
-            warehouses={"DAL": 92, "PHX": 101, "ATL": 33},
-            as_of=stale_as_of,
-        )
-    }
-    flags = stock_flags(lines, stock_results, config)
-
-    assert len(flags) == 1
-    assert flags[0].line == 1
-    assert "stale" in flags[0].reason
+    expected = [
+        {"line": 7, "reason": f"stock reading stale (as_of {as_of.isoformat()})" if reason == "stale" else reason}
+        for reason in expected_reasons
+    ]
+    flags = stock_flags([make_line(7, "PART", 2)], results, config)
+    assert [flag.to_dict() for flag in flags] == expected
 
 
-def test_not_found_and_unavailable_stock_flags(config):
-    lines = [make_line(1, "RL999999", 1), make_line(2, "RL888888", 1)]
-    stock_results = {
-        "RL999999": StockResult(status=NOT_FOUND, part_number="RL999999"),
-        "RL888888": StockResult(status=UNAVAILABLE, part_number="RL888888"),
-    }
-    flags = stock_flags(lines, stock_results, config)
+def test_routing_results_unchanged_except_zero_inventory_reason(db, config):
+    import json
+    from pathlib import Path
+    from src.engine import process_drafts
 
-    reasons = {f.line: f.reason for f in flags}
-    assert reasons[1] == "part not found in stock API"
-    assert reasons[2] == "stock unavailable after retries"
+    root = Path(__file__).resolve().parent.parent
+    fixture = json.loads((root / "stock_fixture.json").read_text())
+
+    class FixtureStockClient:
+        def get_stock_batch(self, part_numbers):
+            return {
+                part: StockResult(
+                    status=OK if part in fixture else NOT_FOUND,
+                    part_number=part,
+                    warehouses=fixture[part]["warehouses"] if part in fixture else None,
+                    as_of=datetime.fromisoformat(fixture[part]["as_of"]) if part in fixture else None,
+                )
+                for part in part_numbers
+            }
+
+    drafts = json.loads((root / "draft_quotes.json").read_text())["drafts"]
+    expected = json.loads((root / "outputs/routing_results.json").read_text())
+    # Accept either sample version; normalize only the known wording correction.
+    zero_stock_quote = next(row for row in expected if row["draft_id"] == "DQ-24108")
+    assert zero_stock_quote["specialist_review_flags"] in (
+        [{"line": 1, "reason": "stock unavailable after retries"}],
+        [{"line": 1, "reason": "out of stock in all warehouses"}],
+    )
+    zero_stock_quote["specialist_review_flags"] = [
+        {"line": 1, "reason": "out of stock in all warehouses"}
+    ]
+    actual = process_drafts(drafts, db, config, FixtureStockClient())
+    assert [{key: row[key] for key in expected[0]} for row in actual] == expected

@@ -3,18 +3,11 @@
 Identity: X-User-Id is a stand-in for authenticated identity (signed JWT /
 mTLS from the IdP) in production; the brief permits a simple header check.
 
-Approval model (per approval_rules.md rule #1, "a quote specialist gives
-final approval on every quote, even when no manager approval is needed"),
-implemented as two steps:
-  - specialist_only quotes: a quote_specialist approves/rejects directly
-    -> "approved" / "rejected" (terminal).
-  - approver_required quotes: the routed approver (manager/VP, backup
-    already applied) must approve first -> "pending_specialist_signoff".
-    A quote_specialist then signs off -> "approved" (terminal). If the
-    routed approver rejects, that is terminal -> "rejected" (no specialist
-    signoff needed on a rejection).
-A quote already in a terminal state (approved/rejected) or "duplicate"
-cannot be acted on again -> 409 Conflict."""
+Flagged manager/VP quotes require specialist review, routed approval, then
+final specialist sign-off. Unflagged manager/VP quotes retain their two-step
+flow. Specialist-only quotes require one specialist decision. Rejection at
+any stage is terminal, as are approval and duplicate status.
+"""
 from datetime import datetime
 
 from fastapi import FastAPI, Header, HTTPException
@@ -31,7 +24,7 @@ conn = store.connect(config.db_path)
 audit_log = AuditLog(conn)
 
 TERMINAL_STATUSES = {"approved", "rejected", "duplicate"}
-ACTIONABLE_STATUSES = {"specialist_only", "approver_required", "pending_specialist_signoff"}
+ACTIONABLE_STATUSES = {"pending_specialist_review", "specialist_only", "approver_required", "pending_specialist_signoff"}
 
 
 def _known_user(user_id: str) -> bool:
@@ -84,19 +77,11 @@ def _load_actionable_quote(draft_id: str) -> dict:
     return quote
 
 
-def _save_status(quote: dict, new_status: str, routing_status: str):
-    """routing_status is the engine-computed status (specialist_only /
-    approver_required) the decision was made against -- distinct from
-    new_status (approved/rejected/pending_specialist_signoff), and what a
-    later reprocess's routing status is compared against."""
-    quote["status"] = new_status
-    store.upsert_quote(conn, quote, quote["raw_draft"])
-    if new_status in store.DECIDED_STATUSES:
-        # Freeze the material fields this decision was made against, so a
-        # later reprocess can tell whether the decision is still valid.
-        decided_quote = store.get_quote(conn, quote["draft_id"])
-        decided_quote["status"] = routing_status
-        store.record_decision_snapshot(conn, quote["draft_id"], decided_quote)
+def _save_status(quote: dict, new_status: str):
+    # Human transitions must not pass through the engine reprocessing path.
+    conn.execute("UPDATE quotes SET status=? WHERE draft_id=?",
+                 (new_status, quote["draft_id"]))
+    store.record_decision_snapshot(conn, quote["draft_id"], quote)
 
 
 @app.post("/quotes/{draft_id}/approve")
@@ -106,7 +91,12 @@ def approve_quote(draft_id: str, x_user_id: str = Header(...)):
     before_status = quote["status"]
     timestamp = datetime.now().astimezone().isoformat()
 
-    if quote["status"] == "specialist_only":
+    if quote["status"] == "pending_specialist_review":
+        if not _is_specialist(x_user_id):
+            raise HTTPException(status_code=403, detail="only a quote specialist may review a flagged quote")
+        new_status = "approver_required"
+
+    elif quote["status"] == "specialist_only":
         if not _is_specialist(x_user_id):
             raise HTTPException(
                 status_code=403,
@@ -134,13 +124,12 @@ def approve_quote(draft_id: str, x_user_id: str = Header(...)):
         raise HTTPException(status_code=409, detail="quote is not actionable")
 
     store.record_approval(conn, draft_id, x_user_id, "approved", reason=None, timestamp=timestamp)
-    routing_status = "approver_required" if quote["approver_id"] else "specialist_only"
-    _save_status(quote, new_status, routing_status)
+    _save_status(quote, new_status)
 
     audit_log.record(
         AuditEntry(
             actor=x_user_id,
-            action="approved",
+            action="specialist_reviewed" if before_status == "pending_specialist_review" else "approved",
             draft_id=draft_id,
             before={"status": before_status},
             after={"status": new_status},
@@ -156,7 +145,10 @@ def reject_quote(draft_id: str, x_user_id: str = Header(...), reason: str | None
     before_status = quote["status"]
     timestamp = datetime.now().astimezone().isoformat()
 
-    if quote["status"] == "specialist_only":
+    if quote["status"] == "pending_specialist_review":
+        if not _is_specialist(x_user_id):
+            raise HTTPException(status_code=403, detail="only a quote specialist may reject during specialist review")
+    elif quote["status"] == "specialist_only":
         if not _is_specialist(x_user_id):
             raise HTTPException(
                 status_code=403,
@@ -179,8 +171,7 @@ def reject_quote(draft_id: str, x_user_id: str = Header(...), reason: str | None
 
     new_status = "rejected"
     store.record_approval(conn, draft_id, x_user_id, "rejected", reason=reason, timestamp=timestamp)
-    routing_status = "approver_required" if quote["approver_id"] else "specialist_only"
-    _save_status(quote, new_status, routing_status)
+    _save_status(quote, new_status)
 
     audit_log.record(
         AuditEntry(

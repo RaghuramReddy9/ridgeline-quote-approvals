@@ -2,132 +2,185 @@
 
 ## Repository
 
-<public GitHub repo URL>
+[RaghuramReddy9/ridgeline-quote-approvals](https://github.com/RaghuramReddy9/ridgeline-quote-approvals)
 
 ## How to Run
 
-```bash
-# 1. Install dependencies
+Run these commands from the repository root in Windows PowerShell.
+The application uses Python 3.10+ syntax. Virtual-environment activation
+is not required when calling its Python executable directly.
+
+Create the environment and install dependencies if needed:
+
+```powershell
 python -m venv .venv
-source .venv/Scripts/activate      # Windows Git Bash; use .venv/bin/activate on macOS/Linux
-pip install -r requirements.txt
-
-# 2. Start the mock stock API (separate terminal)
-MOCK_FAILURE_RATE=0 python mock_stock_api.py
-
-# 3. Process the sample drafts into outputs/routing_results.json
-STOCK_API_URL=http://localhost:8080 python scripts/process_drafts.py
-
-# 4. Run the API server
-uvicorn src.api:app --reload
-
-# 5. Run the tests
-pytest -q
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+Run the tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+In terminal 1, start the mock stock API on port **18080**:
+
+```powershell
+$env:PORT = "18080"
+$env:MOCK_FAILURE_RATE = "0"
+.\.venv\Scripts\python.exe .\mock_stock_api.py
+```
+
+In terminal 2, check the mock and process the sample drafts:
+
+```powershell
+Invoke-RestMethod "http://localhost:18080/v1/health"
+$env:STOCK_API_URL = "http://localhost:18080"
+$env:RIDGELINE_NOW = "2026-10-12T09:30:00-05:00"
+$env:DB_PATH = Join-Path $PWD.Path "outputs\ridgeline.db"
+.\.venv\Scripts\python.exe .\scripts\process_drafts.py
+```
+
+Processing writes `outputs/routing_results.json` and the SQLite database
+at `DB_PATH`. The reference time matches the supplied approval policy.
+Port 18080 is an explicit override; the code defaults to 8080.
+`MOCK_FAILURE_RATE=0` disables simulated failures for this sample run.
+
+In terminal 2, start the approval API on port **8000**:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn src.api:app --host 127.0.0.1 --port 8000
+```
+
+In terminal 3, read the quotes:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/quotes" -Headers @{ "X-User-Id" = "S01" }
+```
+
+API documentation is available at <http://127.0.0.1:8000/docs>.
+Stop each server with Ctrl+C in its terminal.
+
+The server startup, health check, draft processing, and API read commands
+were verified in Windows PowerShell using the existing virtual environment
+and a temporary project copy: 10 drafts processed, 10 quotes returned,
+and `/docs` returned HTTP 200. The test suite passed all 68 tests; it emitted
+one Starlette/httpx deprecation warning. Fresh dependency installation was
+not part of that verification.
 
 ## Approach
 
-**Pricing.** For each line, `src/pricing.py` resolves the customer's contract
-price (`reporting_db/contract_prices.csv`) if a row exists for that
-customer+part and `valid_from <= today <= valid_to`; otherwise it falls back
-to the product's list price. A contract row that exists but has expired
-(`valid_to < today`) also falls back to list price and adds a specialist
-flag on that line. The draft's `proposed_discount_pct` is applied on top of
-the resolved unit price. `net_total` and `list_total` are summed across
-lines (each rounded to 2 decimals), and `effective_discount_pct = (1 -
-net_total/list_total) * 100`.
+**Pricing.** `src/pricing.py` uses a valid customer contract price when
+available, otherwise the product's list price. An expired contract adds a
+specialist flag. The proposed discount applies to the resolved price.
+Line totals are rounded to two decimals before summing; effective discount
+is `100 * (1 - net_total / list_total)`, rounded to two decimals, or zero
+when list total is zero.
 
-**Stock checks.** `src/stock_client.py` calls the stock API's batch
-endpoint with retry + exponential backoff (configurable `max_retries` /
-`base_delay`). After retries are exhausted it never raises — it reports the
-part as unavailable so the engine can flag it, never crash the run. Stock
-status also drives two flags: zero stock across all warehouses, and a
-reading older than 24 hours.
+**Stock checks.** `src/stock_client.py` reads the mock API's batch endpoint.
+`src/rules.py` keeps these conditions distinct:
 
-**Routing / tiers.** `src/rules.py` decides the approval tier from
-`effective_discount_pct` and `net_total`; `src/routing.py` turns a tier into
-a concrete `approver_id`, resolving the customer's region to its regional
-manager (or the VP for the top tier) and substituting the `backup_approver_id`
-whenever that approver is out of office on the reference date.
+| Condition | Specialist flag |
+|---|---|
+| Successful response with total inventory at or below zero | `out of stock in all warehouses` |
+| API unavailable after retries, or no result returned for the part | `stock unavailable after retries` |
+| Part reported missing by the API | `part not found in stock API` |
+| Reading older than the configured maximum age | `stock reading stale (as_of ...)` |
 
-**Where the rules live.** All thresholds (discount/dollar cutoffs,
-confidence minimum, stock/export staleness windows, duplicate window, the VP
-approver id) are a single dict loaded in `src/config.py` from
-`src/rules.py`'s and `pricing.py`'s callers — never hardcoded in
-`if`-statements. To change a threshold without a code release, drop a
-`thresholds.json` file in the repo root with just the keys you want to
-override (e.g. `{"manager_max_effective_discount_pct": 20}`); it's merged
-over the defaults at startup.
+Zero inventory and a stale reading can both produce flags for the same
+line. Exactly 24 hours old is not stale under the default threshold.
 
-**What was stubbed, and why.** The stock API is the provided
-`mock_stock_api.py`/`stock_fixture.json`, standing in for the real
-Ridgeline stock API, which is owned by a different team and not available
-in this challenge. Tests stub `StockResult` objects directly rather than
-making real HTTP calls, since the retry/backoff behavior against the mock
-server is better exercised as an integration check, not unit tests.
+**Routing / tiers.** `src/rules.py` determines the tier from effective
+discount and net total. `src/routing.py` resolves the regional manager or
+VP and substitutes an out-of-office approver's backup. Pricing and routing
+logic were not changed by the stock-flag correction.
 
-**Most important design decision.** The service never writes to SAP and
-never auto-sends a quote: every quote — even one needing no manager
-approval — still requires a human (a quote specialist, or the routed
-manager/VP) to approve it through the API before it's considered final.
-The engine only prices, flags, and routes; a person always signs off.
+**Approval workflow.** The API's stored status tracks human approval
+progress separately from the engine's routing status:
+
+| Quote | Required sequence |
+|---|---|
+| Flagged, manager/VP required | Specialist review -> routed manager/VP approval -> final specialist sign-off |
+| Unflagged, manager/VP required | Routed manager/VP approval -> final specialist sign-off |
+| Specialist-only, flagged or unflagged | Specialist approval |
+
+Use `POST /quotes/{draft_id}/approve` for each step. Flagged manager/VP
+quotes start at `pending_specialist_review`, then move to
+`approver_required`, `pending_specialist_signoff`, and finally `approved`.
+Use `POST /quotes/{draft_id}/reject?reason=...` to reject at the current
+step. Rejection is terminal.
+
+The routing export retains its seven fields: `draft_id`, `status`,
+`net_total`, `effective_discount_pct`, `approver_id`,
+`specialist_review_flags`, and `duplicate_of`. Its statuses describe
+routing, not live approval progress. The regression test accepts either the
+legacy or corrected zero-inventory wording for DQ-24108 in the sample output,
+normalizes that one expected flag in memory, and compares all exported fields.
+Tests can run before or after regenerating the sample output.
+
+**Configuration.** `src/config.py` loads default thresholds and merges
+optional overrides from `thresholds.json` in the repository root at startup.
+Restart the API or rerun processing after changing that file. Environment
+variables configure `RIDGELINE_NOW`, `REPORTING_DB_PATH`, `STOCK_API_URL`,
+and `DB_PATH`; the application does not automatically load `.env` files.
+
+**Data and persistence.** The implementation reads CSV reporting exports
+and the provided `mock_stock_api.py` / `stock_fixture.json`. It stores
+quotes, approval records, and audit entries in its own SQLite database.
+It does not write to SAP or send quotes to customers. Every approved quote
+requires a final specialist decision.
 
 ## Reliability
 
-- **Stock API retries**: exponential backoff (default base 0.2s, up to 4
-  retries) on `503`; after exhaustion the part is marked unavailable and
-  flagged for specialist review rather than failing the request.
-- **Stale/unavailable data**: a stock reading older than 24 hours, or a
-  reporting DB export older than 36 hours, is flagged for specialist
-  confirmation rather than silently used.
-- **Duplicate detection**: a draft sharing both `rfq_id` and the same line
-  set as another draft received within the last 24 hours is marked
-  `duplicate` and does not generate a second approval request.
-- **Role-based access**: `POST /quotes/{id}/approve` and `/reject` require
-  an `X-User-Id` header; only a quote specialist, or the quote's already-
-  resolved `approver_id` (backup already applied), may act on it. A quote
-  specialist may approve a specialist_only quote; an approver_required quote
-  can only be approved by its routed approver (backup already applied), and
-  a specialist cannot bypass the manager/VP tier. Approving or rejecting a
-  quote that is already decided or a duplicate returns 409.
-- **Stale approvals**: if a quote is reprocessed after a human decision and
-  a material field changed (net total, effective discount, tier, approver,
-  or flags), the prior approval is invalidated and the quote is reset for
-  re-approval — the original decision stays in the audit history, and the
-  invalidation is recorded as a new audit entry. A human decision is never
-  silently overwritten.
+- **Retries:** the stock client retries HTTP transport errors and responses
+  other than 200/404, including 503, with exponential backoff. Defaults are
+  four retries and a 0.2-second base delay. Exhausted attempts become an
+  unavailable-stock result. Malformed successful responses are not covered
+  by that retry handling.
+- **Specialist flags:** low extraction confidence, expired contracts,
+  stock conditions above, and reporting exports older than 36 hours are
+  flagged under the default thresholds.
+- **Duplicates:** within the supplied batch and configured time window,
+  matching RFQ IDs and line signatures (part, quantity, unit) mark later
+  drafts as duplicates. Detection does not query historical SQLite quotes.
+- **Authorization:** read and decision endpoints require `X-User-Id`.
+  It is a caller-supplied identity placeholder, not production authentication.
+  Unknown users receive 401; missing required headers receive 422. Only a
+  specialist can act at specialist steps, and only the resolved approver
+  can act at the manager/VP step. Wrong users receive 403. Decisions on
+  approved, rejected, or duplicate quotes receive 409.
+- **Audit and stale approvals:** each human transition records a material
+  snapshot. Reprocessing identical material inputs retains partial progress
+  and final decisions. Changes to raw draft content, customer/RFQ, totals,
+  discount, approver, duplicate status, or flags invalidate the snapshot and
+  reset approval. Flag order alone does not invalidate it. Startup resets
+  decisions lacking the current workflow-version snapshot and moves legacy
+  flagged manager/VP requests to specialist review. Prior decision and audit
+  records remain intact; transitions and resets record actor, time, and
+  before/after values.
+- **Tests:** coverage includes approval order for managers, VPs and backups;
+  unauthorized actions; rejection at every flagged stage; stale decisions;
+  material changes; distinct stock flags; and routing/pricing regression checks.
 
 ## Production
 
+The diagram shows the reporting-data boundary and human approval gate.
+SAP export scheduling and customer delivery are outside this implementation;
+`approved` records eligibility for manual release, not a delivery action.
+
 ```mermaid
 flowchart LR
-    RDB[("Reporting DB<br/>read-only nightly export")] --> SVC["Quote Approval Service<br/>price · stock · flag · route"]
+    RDB[("Reporting DB<br/>read-only export")] --> SVC["Quote Approval Service<br/>price / stock / flag / route"]
     STOCK["Stock API<br/>retry + backoff"] --> SVC
     SVC --> AUDIT[("Audit log<br/>who / what / when")]
     SVC --> HUMAN{{"Human approval gate<br/>specialist / manager / VP"}}
-    HUMAN -->|approved| CUSTOMER["Quote released to customer"]
-    HUMAN -->|rejected| END["Returned to specialist"]
-    SAP[("SAP — system of record")] -. "nightly export (read-only)" .-> RDB
+    HUMAN -->|approved| CUSTOMER["Eligible for manual release"]
+    HUMAN -->|rejected| END["Rejected quote"]
+    SAP[("SAP - system of record")] -. "export (outside this service)" .-> RDB
     SVC -. "never writes" .-> SAP
 ```
 
-- **Deploy/connect without writing to SAP**: the service only ever reads
-  the nightly reporting_db export and the stock API; it has no SAP
-  credentials or write path. It persists its own state (quotes, approvals,
-  audit) in its own database, and a person remains the only actor who can
-  move a quote toward the customer.
-- **What to monitor**: stock API error/retry rate, reporting-export age
-  (alert as it approaches the 36h staleness threshold), count of quotes
-  stuck in `approver_required` past some SLA, and **time from draft
-  creation to approval decision** per tier, to catch approvers falling
-  behind.
-- **Change approval rules without a code release**: drop or update
-  `thresholds.json` in the deployment (or point at it via config) — no
-  code change or redeploy needed, since `src/config.py` loads it at
-  startup and `src/rules.py` never hardcodes a threshold.
-- **With two more weeks**: replace the CSV-reading `ReportingDB` with a
-  real read replica connection and a scheduled refresh job; add a small
-  approver-facing UI instead of raw endpoints; make the audit log
-  queryable/exportable for compliance; add idempotency keys to the
-  approve/reject endpoints; and load-test the stock client's retry
-  behavior under sustained upstream failure.
+The current implementation uses a mock stock service, CSV reporting data,
+a caller-supplied identity header, and SQLite. It does not include a live
+SAP integration, a customer-delivery endpoint, an approver-facing UI,
+or an API endpoint for querying the audit log.

@@ -91,7 +91,7 @@
     "specialist_review_flags": [
       {
         "line": 1,
-        "reason": "stock unavailable after retries"
+        "reason": "out of stock in all warehouses"
       }
     ],
     "duplicate_of": null

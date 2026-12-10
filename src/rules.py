@@ -85,10 +85,9 @@ def stock_flags(
             if total_stock <= 0:
                 flags.append(
                     SpecialistFlag(
-                        line=line["line"], reason="stock unavailable after retries"
+                        line=line["line"], reason="out of stock in all warehouses"
                     )
                 )
-                continue
             if config.is_stale(result.as_of, max_age):
                 flags.append(
                     SpecialistFlag(

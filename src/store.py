@@ -53,43 +53,51 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.executescript(SCHEMA)
     conn.commit()
+    upgrade_workflows(conn)
     return conn
 
 
-# Statuses that represent a recorded human decision. Reprocessing a draft
-# (e.g. re-running scripts/process_drafts.py) must never silently clobber
-# these -- see upsert_quote for the compare-and-invalidate logic.
-DECIDED_STATUSES = {"approved", "rejected"}
+# Snapshots cover partial progress as well as terminal decisions.
+WORKFLOW_VERSION = 2
+DECIDED_STATUSES = {"approved", "rejected", "pending_specialist_signoff"}
+MATERIAL_FIELDS = (
+    "net_total", "list_total", "effective_discount_pct", "approver_id", "status",
+    "rfq_id", "customer_id", "duplicate_of", "raw_draft",
+)
 
-# Fields compared between the decided snapshot and a fresh engine result to
-# decide whether a recorded decision is still valid.
-MATERIAL_FIELDS = ("net_total", "effective_discount_pct", "approver_id", "status")
+
+def routing_status(row: dict) -> str:
+    if row["status"] == "duplicate":
+        return "duplicate"
+    return "approver_required" if row.get("approver_id") else "specialist_only"
+
+
+def initial_status(row: dict) -> str:
+    status = routing_status(row)
+    if status == "approver_required" and row.get("specialist_review_flags"):
+        return "pending_specialist_review"
+    return status
 
 
 def _material_snapshot(row: dict) -> dict:
-    return {
-        "status": row.get("status"),
-        "net_total": row.get("net_total"),
-        "effective_discount_pct": row.get("effective_discount_pct"),
-        "approver_id": row.get("approver_id"),
-        "specialist_review_flags": row.get("specialist_review_flags", []),
-    }
+    snapshot = {field: row.get(field) for field in MATERIAL_FIELDS}
+    snapshot["status"] = routing_status(row)
+    snapshot["specialist_review_flags"] = row.get("specialist_review_flags", [])
+    snapshot["workflow_version"] = WORKFLOW_VERSION
+    return snapshot
 
 
 def _material_change(old_snapshot: dict, new_row: dict) -> bool:
     new_snapshot = _material_snapshot(new_row)
-    for field in MATERIAL_FIELDS:
-        if old_snapshot.get(field) != new_snapshot.get(field):
-            return True
-    # Compare flag sets order-independently (by (line, reason) pairs).
+    if any(old_snapshot.get(field) != new_snapshot.get(field) for field in MATERIAL_FIELDS):
+        return True
     old_flags = {(f.get("line"), f.get("reason")) for f in old_snapshot.get("specialist_review_flags", [])}
-    new_flags = {(f.get("line"), f.get("reason")) for f in new_snapshot.get("specialist_review_flags", [])}
+    new_flags = {(f.get("line"), f.get("reason")) for f in new_snapshot["specialist_review_flags"]}
     return old_flags != new_flags
 
 
 def record_decision_snapshot(conn: sqlite3.Connection, draft_id: str, quote_row: dict):
-    """Call when a quote becomes approved/rejected: freezes the material
-    fields it was decided against, so a later reprocess can detect drift."""
+    """Freeze the material inputs after every human workflow transition."""
     import json
 
     conn.execute(
@@ -100,120 +108,82 @@ def record_decision_snapshot(conn: sqlite3.Connection, draft_id: str, quote_row:
 
 
 def upsert_quote(conn: sqlite3.Connection, row: dict, raw_draft: dict, audit_log=None):
-    """Insert or refresh a quote's engine-computed fields (pricing, flags,
-    routing).
+    """Persist engine routing separately from live approval progress.
 
-    If the quote already has a recorded human decision (approved/rejected):
-      - If nothing material changed vs. the snapshot taken at decision time,
-        the decision is left intact and an audit row notes "no material
-        change, decision retained".
-      - If something material did change, the decision is invalidated: the
-        quote is reset to its freshly computed status/approver_id (back to
-        specialist_only / approver_required, clearing the recorded
-        decision so it must be re-approved), and an audit row captures the
-        before/after and the reason. The original approval/rejection stays
-        in the audit table -- invalidation is a new row, never an edit."""
+    Preserve current decisions only while their policy version and material
+    inputs match. Never mutate the engine result or erase decision history.
+    """
     import json
-    from src.audit import AuditEntry
+    from src.audit import AuditEntry, AuditLog
 
+    audit_log = audit_log or AuditLog(conn)
+    incoming = dict(row, raw_draft=raw_draft)
     existing = get_quote(conn, row["draft_id"])
-
-    if existing is not None and existing["status"] in DECIDED_STATUSES:
-        snapshot = existing.get("decided_snapshot") or _material_snapshot(existing)
-
-        if not _material_change(snapshot, row):
-            if audit_log is not None:
-                audit_log.record(
-                    AuditEntry(
-                        actor="system:quote-engine",
-                        action="reprocessed_no_material_change_decision_retained",
-                        draft_id=row["draft_id"],
-                        before=None,
-                        after={"status": existing["status"], "approver_id": existing["approver_id"]},
-                    )
-                )
-            # Refresh non-material fields only (e.g. duplicate_of, raw draft).
-            conn.execute(
-                """UPDATE quotes SET duplicate_of=?, raw_draft_json=? WHERE draft_id=?""",
-                (row.get("duplicate_of"), json.dumps(raw_draft), row["draft_id"]),
-            )
-            conn.commit()
-            return
-
-        # Material change: invalidate the decision and reset to the new
-        # computed routing. The prior approval/rejection remains in the
-        # `approvals` table and in prior audit rows untouched.
-        if audit_log is not None:
-            audit_log.record(
-                AuditEntry(
-                    actor="system:quote-engine",
-                    action="material_change_on_reprocess_prior_decision_invalidated",
-                    draft_id=row["draft_id"],
-                    before={
-                        "status": existing["status"],
-                        "approver_id": existing["approver_id"],
-                        "net_total": existing["net_total"],
-                        "effective_discount_pct": existing["effective_discount_pct"],
-                    },
-                    after={
-                        "status": row["status"],
-                        "approver_id": row.get("approver_id"),
-                        "net_total": row.get("net_total"),
-                        "effective_discount_pct": row.get("effective_discount_pct"),
-                    },
-                )
-            )
-        conn.execute(
-            """UPDATE quotes SET
-                status=?, net_total=?, list_total=?, effective_discount_pct=?,
-                approver_id=?, duplicate_of=?, specialist_review_flags_json=?,
-                raw_draft_json=?, decided_snapshot_json=NULL
-               WHERE draft_id=?""",
-            (
-                row["status"],
-                row.get("net_total"),
-                row.get("list_total"),
-                row.get("effective_discount_pct"),
-                row.get("approver_id"),
-                row.get("duplicate_of"),
-                json.dumps(row.get("specialist_review_flags", [])),
-                json.dumps(raw_draft),
-                row["draft_id"],
-            ),
-        )
-        conn.commit()
-        return
+    status = initial_status(incoming)
+    snapshot = None
+    action = "workflow_initialized"
+    if existing is not None:
+        prior = existing.get("decided_snapshot")
+        has_progress = prior is not None or existing["status"] in DECIDED_STATUSES
+        outdated = has_progress and (not prior or prior.get("workflow_version") != WORKFLOW_VERSION)
+        if has_progress and not outdated and not _material_change(prior, incoming):
+            status = existing["status"]
+            snapshot = prior
+            action = "reprocessed_no_material_change_decision_retained"
+        elif has_progress:
+            action = ("outdated_workflow_prior_decision_invalidated" if outdated else
+                      "material_change_on_reprocess_prior_decision_invalidated")
+        else:
+            action = "workflow_reset_on_reprocess"
 
     conn.execute(
         """INSERT INTO quotes (
             draft_id, rfq_id, customer_id, status, net_total, list_total,
             effective_discount_pct, approver_id, duplicate_of,
-            specialist_review_flags_json, raw_draft_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            specialist_review_flags_json, raw_draft_json, decided_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(draft_id) DO UPDATE SET
+            rfq_id=excluded.rfq_id,
+            customer_id=excluded.customer_id,
             status=excluded.status,
             net_total=excluded.net_total,
             list_total=excluded.list_total,
             effective_discount_pct=excluded.effective_discount_pct,
             approver_id=excluded.approver_id,
             duplicate_of=excluded.duplicate_of,
-            specialist_review_flags_json=excluded.specialist_review_flags_json
+            specialist_review_flags_json=excluded.specialist_review_flags_json,
+            raw_draft_json=excluded.raw_draft_json,
+            decided_snapshot_json=excluded.decided_snapshot_json
         """,
         (
-            row["draft_id"],
-            row["rfq_id"],
-            row["customer_id"],
-            row["status"],
-            row.get("net_total"),
-            row.get("list_total"),
-            row.get("effective_discount_pct"),
-            row.get("approver_id"),
-            row.get("duplicate_of"),
-            json.dumps(row.get("specialist_review_flags", [])),
-            json.dumps(raw_draft),
+            row["draft_id"], row["rfq_id"], row["customer_id"], status,
+            row.get("net_total"), row.get("list_total"),
+            row.get("effective_discount_pct"), row.get("approver_id"),
+            row.get("duplicate_of"), json.dumps(row.get("specialist_review_flags", [])),
+            json.dumps(raw_draft), json.dumps(snapshot) if snapshot else None,
         ),
     )
+    audit_log.record(AuditEntry(
+        actor="system:quote-engine", action=action, draft_id=row["draft_id"],
+        before=existing,
+        after=dict(_material_snapshot(incoming), status=status),
+    ))
     conn.commit()
+
+
+def upgrade_workflows(conn: sqlite3.Connection):
+    """Reset legacy decisions on startup, retaining approvals and audit rows."""
+    for quote in list_quotes(conn):
+        snapshot = quote.get("decided_snapshot")
+        old_decision = (snapshot is not None or quote["status"] in DECIDED_STATUSES) and (
+            not snapshot or snapshot.get("workflow_version") != WORKFLOW_VERSION
+        )
+        missing_review = (
+            quote["status"] == "approver_required"
+            and quote["specialist_review_flags"] and not snapshot
+        )
+        if old_decision or missing_review:
+            upsert_quote(conn, quote, quote["raw_draft"])
 
 
 def get_quote(conn: sqlite3.Connection, draft_id: str) -> dict | None:

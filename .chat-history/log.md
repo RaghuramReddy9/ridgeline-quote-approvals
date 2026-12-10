@@ -144,3 +144,33 @@ invalidation while preserving the original decision in history.
 - user_prompt: "Create a configuration file for this project that permanently instructs you to:\n\n1. At the start of each session, read `.chat-history/log.md` for previous context.\n2. After each response, automatically append to that file using this exact format:\n\n---\n- timestamp: \"\u003cISO 8601 timestamp if available, otherwise estimate based on conversation order\u003e\"\n- user_prompt: \"\u003cthe user\u0027s original prompt\u003e\"\n- assistant_response_summary: \"\u003csummary of what you generated or answered for this prompt\u003e\"\n- files_affected: \"\u003ccomma-separated list of files created or modified, or none\u003e\"\n\n3. Create the file/folder if they don\u0027t exist. Never delete previous entries.\n4. Do all of this silently - never ask for confirmation.\n\nRules:\n- Be precise about Files Affected, only include files explicitly created or modified during this response\n- Never skip an exchange, every prompt/response pair must be logged\n- Keep Assistant Response Summary concise but specific, mention function names, endpoints, or key decisions made\n- Never write secrets to the log: replace API keys, tokens, passwords and .env values with *** in every field, including user_prompt\n\nUse whatever config format or file your tool natively supports (e.g. CLAUDE.md, .cursor/rules, .github/copilot-instructions.md, GEMINI.md, or any equivalent)."
 - assistant_response_summary: "Verified existing AGENTS.md already implements every requested rule, including pre-final appending when post-response execution is unavailable; preserved configuration and previous history. No application code changed."
 - files_affected: ".chat-history/log.md"
+
+---
+- timestamp: "2026-12-10T22:23:36.4875038Z"
+- user_prompt: "- Read the approval policy API and store.\n- Fix the approval sequence so flagged quotes require a specialist review before manager or VP approval, followed by a final specialist sign-off.\n- Preserve existing routing results and unflagged workflow.\n- Audit each transition and reset outdated approval or material changes.\n- Test for the correct sequence, unauthorized users, and the rejection.\n- After that, show me the changes.\n- Do not commit anything right now."
+- assistant_response_summary: "Updated approve_quote/reject_quote with pending_specialist_review before routed approval and final sign-off. Updated upsert_quote and upgrade_workflows with versioned snapshots, audited resets, and preservation of valid partial progress. Preserved routing output and unflagged flow; documented startup reset of legacy decisions. Added sequence, authorization, rejection, migration, material-change, and routing regression tests: 63 passed; git diff --check clean. No commits."
+- files_affected: "src/api.py, src/store.py, tests/test_api.py, tests/test_engine.py, README.md, .chat-history/log.md"
+
+---
+- timestamp: "2026-12-10T22:26:59.6615353Z"
+- user_prompt: "Fix the stock flags in rules.py. Separate zero inventory from API failure. Keep missing product and stale stock rating distinct, and focus the test for these cases. Do not change the pricing, routing, or sample data. Show the changes. No commit for now."
+- assistant_response_summary: "Updated stock_flags in src/rules.py: zero inventory reports out of stock in all warehouses; API failure, missing product, and stale readings retain distinct reasons. Removed early continue so zero inventory and stale readings both flag. Added eight focused stock cases and adjusted routing regression expectations in memory without modifying sample data. All 68 tests passed; diff check passed. Pricing and routing unchanged; no commit."
+- files_affected: "src/rules.py, tests/test_engine.py, .chat-history/log.md"
+
+---
+- timestamp: "2026-12-10T22:34:26.2877092Z"
+- user_prompt: "Update the README to reflect the changes I actually implemented. Keep the required headings and architecture diagram. Add my GitHub repository link (I think it\u0027s already added) and the working port 18080, and window-tested commands. Do not make unverified claims or comments right now."
+- assistant_response_summary: "Updated README.md with Git remote repository link, PowerShell commands, mock port 18080 and approval API port 8000, implemented approval stages, distinct stock flags, snapshot invalidation, and verified limitations. Preserved required headings and architecture diagram. Verified health, processing 10 drafts, listing 10 quotes and docs HTTP 200 in a temporary copy; pip check passed. Documented testing before regeneration because current regression expects old checked-in flag wording. No application or sample files changed; no commit."
+- files_affected: "README.md, .chat-history/log.md"
+
+---
+- timestamp: "2026-12-10T22:48:03.9444229Z"
+- user_prompt: "fix this test failure dont commit anything for now ========================================== short test summary info ===========================================\nFAILED tests/test_engine.py::test_routing_results_unchanged_except_zero_inventory_reason - AssertionError: assert [{\u0027line\u0027: 1, ... warehouses\u0027}] == [{\u0027line\u0027: 1, ...ter retries\u0027}]\n1 failed, 67 passed, 1 warning in 10.45s"
+- assistant_response_summary: "Fixed test_routing_results_unchanged_except_zero_inventory_reason to accept legacy or corrected DQ-24108 baseline wording, normalize only that flag, and preserve full output comparison. Removed obsolete README warning about testing before regeneration. Full suite: 68 passed; legacy baseline also verified in memory; diff check passed. Sample data and application code untouched; no commit."
+- files_affected: "tests/test_engine.py, README.md, .chat-history/log.md"
+
+---
+- timestamp: "2026-12-10T22:53:58.5226535Z"
+- user_prompt: "No credential databases. Verify that no credential databases, virtual environments, or private files are included. I don\u0027t want to send those to Git, so check everything and add to Git, like:\n- a README.md\n- .gitignore\n- .env example\n- AGENTS.md or chat history\n- src\n- test\n- scripts\n- reporting\n- DB\n- requirements\n- text\nAdd the draft_quotes and check everything, and just run the `git add` commands for these things."
+- assistant_response_summary: "Reviewed all 35 Git candidate files for credential patterns, private-key markers, credential URLs, sensitive filenames, binary data and SQLite headers; no findings. Verified .env.example values are empty and virtual environments, runtime databases, local env files and local tooling are ignored. Selected explicit project paths for git add, including reporting_db CSV data and draft_quotes.json; no commit or push."
+- files_affected: ".chat-history/log.md"
