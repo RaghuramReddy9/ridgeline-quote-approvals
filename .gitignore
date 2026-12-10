@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+outputs/ridgeline.db
+ridgeline.db
+.DS_Store
+
+# Local runtime and tooling
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+.remember/
+.github/modernize/
+.env.*
+!.env.example
